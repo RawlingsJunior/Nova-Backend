@@ -7,6 +7,7 @@ require('dotenv').config({ override: true });
 const helmet = require('helmet');
 /** @type {any} */
 const hpp = require('hpp');
+/** @type {any} */
 const compression = require('compression');
 
 const logger = require('./lib/logger');
@@ -17,19 +18,41 @@ const {
   bookingLimiter, 
   chatbotLimiter 
 } = require('./middleware/rateLimiter');
+const { csrfProtection } = require('./middleware/csrf');
 
 const app = express();
 app.set('trust proxy', 1); // Enable proxy forwarding for Render/Cloudflare/reverse proxies
 const PORT = process.env.PORT || 5000;
 
-// Initialize Database
+// Initialize Database & Domain Event Bus
 const initializeDatabase = require('./initDb');
 initializeDatabase();
+require('./events');
 
 // 1. CORS MUST come first — before helmet and rate limiters
-// so that preflight OPTIONS requests receive proper headers
+// so that preflight OPTIONS requests receive proper headers.
+// SEC-02: exact origin allowlist — never a wildcard with credentials.
+// Configure additional origins with the comma-separated ALLOWED_ORIGINS env var.
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://novaeyecareservice.com',
+  'https://www.novaeyecareservice.com',
+  'http://localhost:5173',
+  'http://localhost:4173',
+  'http://localhost:8080'
+];
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const corsOrigins = allowedOrigins.length ? allowedOrigins : DEFAULT_ALLOWED_ORIGINS;
+
 app.use(cors({
-  origin: true, // reflect the requesting origin
+  origin: (origin, callback) => {
+    // Allow same-origin / non-browser (no Origin header) requests.
+    if (!origin) return callback(null, true);
+    if (corsOrigins.includes(origin)) return callback(null, true);
+    return callback(null, false);
+  },
   credentials: true,
   exposedHeaders: ['X-Request-ID', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Retry-After', 'ETag', 'X-Cache']
 }));
@@ -118,6 +141,15 @@ app.use((req, res, next) => {
       userAgent: req.headers['user-agent']
     });
   });
+  next();
+});
+
+// 7b. CSRF protection for cookie-authenticated state-changing requests (SEC-02)
+app.use(csrfProtection);
+
+// 7c. Sensitive API responses must never be cached by browsers or shared proxies (SEC-04)
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
   next();
 });
 

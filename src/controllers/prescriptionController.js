@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const { eventBus, EventTypes } = require('../events');
 
 const getMyPrescriptions = async (req, res) => {
   try {
@@ -34,7 +35,18 @@ const createPrescription = async (req, res) => {
       'INSERT INTO prescriptions (patient_id, doctor_name, prescription_details) VALUES ($1, $2, $3) RETURNING *',
       [patientId, doctorName, details]
     );
-    res.status(201).json(result.rows[0]);
+    const prescription = result.rows[0];
+
+    eventBus.emitAsync(EventTypes.PRESCRIPTION_CREATED, {
+      prescription,
+      patientId,
+      doctorName,
+      user: req.user,
+      requestId: req.id,
+      ip: req.ip
+    });
+
+    res.status(201).json(prescription);
   } catch (err) {
     console.error(err);
     res.status(500).send('Server error');

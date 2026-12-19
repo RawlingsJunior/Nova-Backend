@@ -33,13 +33,11 @@ const validate = (req, res, next) => {
 };
 
 // Auth Validation
+// Registration now verifies a one-time server-side draft with the OTP only; the
+// password and profile details are supplied earlier via /auth/send-otp.
 const registerValidation = [
-  body('fullName').notEmpty().withMessage('Full name is required').trim().escape(),
-  body('email').isEmail().withMessage('Please include a valid email').normalizeEmail(),
-  body('password')
-    .matches(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]).{8,}$/)
-    .withMessage('Password must be at least 8 characters and include uppercase, lowercase, a number, and a special character'),
-  body('phone').notEmpty().withMessage('Phone number is required').trim()
+  body('draftRef').notEmpty().withMessage('Registration reference is required').trim(),
+  body('otp').notEmpty().withMessage('Verification code is required').trim()
 ];
 
 const loginValidation = [

@@ -338,13 +338,22 @@ function localNLPMatcher(userQuery, clinicData, servicesList, kbList, lang = 'en
 /**
  * Stream a local text response as SSE chunks matching OpenAI format
  */
-async function streamLocalResponse(res, text) {
+async function streamLocalResponse(req, res, text) {
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+
+  let isClosed = false;
+  if (req && req.on) {
+    req.on('close', () => {
+      isClosed = true;
+    });
+  }
 
   const words = text.split(/(\s+)/);
   for (let i = 0; i < words.length; i += 3) {
+    if (isClosed) break;
     const slice = words.slice(i, i + 3).join('');
     const chunk = {
       choices: [{ delta: { content: slice }, index: 0 }],
@@ -354,10 +363,15 @@ async function streamLocalResponse(res, text) {
       object: 'chat.completion.chunk'
     };
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    if (typeof (/** @type {any} */ (res)).flush === 'function') {
+      (/** @type {any} */ (res)).flush();
+    }
     await new Promise(r => setTimeout(r, 20));
   }
-  res.write('data: [DONE]\n\n');
-  res.end();
+  if (!isClosed) {
+    res.write('data: [DONE]\n\n');
+    res.end();
+  }
 }
 
 const chatWithAI = async (req, res) => {
@@ -539,11 +553,19 @@ Optometric Terms in Pure Asante Twi:
 
           if (aiResponse.ok && aiResponse.body) {
             res.setHeader('Content-Type', 'text/event-stream');
-            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
             res.setHeader('Connection', 'keep-alive');
+            res.setHeader('X-Accel-Buffering', 'no');
+
+            let isClientClosed = false;
+            req.on('close', () => { isClientClosed = true; });
 
             for await (const chunk of aiResponse.body) {
+              if (isClientClosed) break;
               res.write(chunk);
+              if (typeof (/** @type {any} */ (res)).flush === 'function') {
+                (/** @type {any} */ (res)).flush();
+              }
             }
             return res.end();
           } else {
@@ -559,7 +581,7 @@ Optometric Terms in Pure Asante Twi:
     // If external AI models fail or API key is absent, use our Local Semantic NLP Engine
     console.info('Switching to local semantic NLP engine fallback for response...');
     const localAnswer = localNLPMatcher(lastUserMessage, clinicData, servicesList, kbEntries, lang, isVoice);
-    return await streamLocalResponse(res, localAnswer);
+    return await streamLocalResponse(req, res, localAnswer);
 
   } catch (err) {
     console.error('Global Chat Exception:', err);
@@ -573,7 +595,7 @@ Optometric Terms in Pure Asante Twi:
         : (isVoiceReq
             ? "Hello! This is Nova Eye Care in Abuakwa. Please call our clinic directly at 054 417 2089 for assistance."
             : `Hello! 👋 Thank you for contacting Nova Eye Care. We are here to help you see better and live brighter. Please call our clinic directly at +233 54 417 2089 or [Book an Appointment Online](/book).`);
-      return await streamLocalResponse(res, fallbackMsg);
+      return await streamLocalResponse(req, res, fallbackMsg);
     }
     res.end();
   }

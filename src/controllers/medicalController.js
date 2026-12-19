@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { logAuditEvent } = require('../lib/auditLogger');
+const { eventBus, EventTypes } = require('../events');
 
 const getScreenings = async (req, res) => {
   try {
@@ -70,18 +71,12 @@ const createScreening = async (req, res) => {
     /** @type {any} */
     const screening = result.rows[0];
 
-    logAuditEvent({
-      userId: req.user ? req.user.id : null,
-      action: 'EYE_SCREENING_RECORDED',
-      details: {
-        screeningId: screening.id,
-        patientId,
-        diagnosis,
-        vaRight,
-        vaLeft,
-        screenedBy
-      },
-      req
+    eventBus.emitAsync(EventTypes.SCREENING_RECORDED, {
+      screening,
+      patientId,
+      screenedBy,
+      requestId: req.id,
+      ip: req.ip
     });
 
     res.status(201).json(screening);

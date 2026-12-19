@@ -2,7 +2,9 @@ const express = require('express');
 const router = express.Router();
 const { 
   register, 
+  getRegistrationDraft,
   login, 
+  logout,
   getMe, 
   adminCreateUser, 
   adminResetPassword, 
@@ -15,18 +17,20 @@ const {
   googleLogin
 } = require('../controllers/authController');
 const { getPendingAdmins, addPendingAdmin, removePendingAdmin } = require('../controllers/adminAuthController');
-const { authMiddleware, adminMiddleware, superAdminMiddleware } = require('../middleware/auth');
+const { authMiddleware, optionalAuthMiddleware, adminMiddleware, superAdminMiddleware } = require('../middleware/auth');
 const { validate, registerValidation, loginValidation } = require('../middleware/validation');
 
 // Public Auth Routes
 router.get('/captcha', getCaptcha);
 router.post('/send-otp', sendOtp);
+router.get('/registration-draft/:ref', getRegistrationDraft);
 router.post('/send-reset-otp', sendResetOtp);
 router.post('/verify-reset-otp', verifyResetOtp);
 router.post('/reset-password', resetPassword);
 router.post('/register', registerValidation, validate, register);
 router.post('/login', loginValidation, validate, login);
 router.post('/google', googleLogin);
+router.post('/logout', optionalAuthMiddleware, logout);
 
 // Protected Auth Routes
 router.get('/me', authMiddleware, getMe);

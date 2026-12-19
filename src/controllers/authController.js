@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 /** @type {any} */
@@ -8,35 +9,49 @@ const { sendEmail } = require('../services/emailService');
 const { notifyAdmins } = require('../services/adminNotificationService');
 const { logAuditEvent } = require('../lib/auditLogger');
 const { getAuth, isConfigured: isFirebaseConfigured } = require('../config/firebase');
+const { eventBus, EventTypes } = require('../events');
+const {
+  createDraft,
+  getDraft,
+  refreshDraftOtp,
+  deleteDraft,
+  markResetTokenUsed,
+  isResetTokenUsed
+} = require('../lib/authDrafts');
+const {
+  setSessionCookie,
+  clearSessionCookie,
+  revokeJti,
+  invalidateUserSessions
+} = require('../lib/session');
+
+const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]).{8,}$/;
+
+const generateOtp = () => Math.floor(100000 + Math.random() * 900000).toString();
 
 const register = async (req, res) => {
-  const { 
-    email, password, fullName, phone,
-    nationality, gender, dateOfBirth, address, bloodGroup, region, emergencyContactName, emergencyContactPhone,
-    ocularHistory, systemicConditions, currentMedications, familyEyeHistory, allergies,
-    otp, otpToken
-  } = req.body;
+  const { draftRef, otp } = req.body;
 
-  // 0. Verify OTP
-  if (!otpToken || !otp) {
+  // 0. Verify OTP against the short-lived server-side registration draft.
+  //    The browser never receives the pending profile, the password or the OTP code.
+  if (!draftRef || !otp) {
     return res.status(400).json({ message: 'OTP verification is required' });
   }
 
-  try {
-    /** @type {any} */
-    const decoded = jwt.verify(otpToken, process.env.JWT_SECRET || 'secret');
-    if (decoded.email !== email) {
-      return res.status(400).json({ message: 'OTP email does not match registration email' });
-    }
-    if (decoded.phone !== phone) {
-      return res.status(400).json({ message: 'OTP phone number does not match registration phone number' });
-    }
-    if (decoded.otp !== otp) {
-      return res.status(400).json({ message: 'Invalid OTP code' });
-    }
-  } catch (err) {
-    return res.status(400).json({ message: 'OTP verification expired or invalid. Please request a new one.' });
+  const draft = getDraft(draftRef, 'signup');
+  if (!draft) {
+    return res.status(400).json({ message: 'Your registration session has expired. Please sign up again.' });
   }
+
+  if (draft.otp !== String(otp)) {
+    return res.status(400).json({ message: 'Invalid OTP code' });
+  }
+
+  const {
+    email, phone, fullName, passwordHash,
+    nationality, gender, dateOfBirth, address, bloodGroup, region, emergencyContactName, emergencyContactPhone,
+    ocularHistory, systemicConditions, currentMedications, familyEyeHistory, allergies
+  } = draft.data;
 
   const client = await db.pool.connect();
 
@@ -47,22 +62,19 @@ const register = async (req, res) => {
     const userExists = await client.query('SELECT * FROM users WHERE email = $1', [email]);
     if (userExists.rows.length > 0) {
       await client.query('ROLLBACK');
+      deleteDraft(draftRef);
       return res.status(400).json({ message: 'User already exists' });
     }
 
-    // 2. Hash password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
-
-    // 3. Create user in 'users' table
+    // 2. Create user in 'users' table (password already hashed when the draft was created)
     /** @type {any} */
     const newUser = await client.query(
       'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
-      [email, hashedPassword]
+      [email, passwordHash]
     );
     const userId = newUser.rows[0].id;
 
-    // 4. Create profile in 'profiles' table
+    // 3. Create profile in 'profiles' table
     await client.query(
       `INSERT INTO profiles (
         id, full_name, email, phone, nationality, gender, date_of_birth, 
@@ -71,7 +83,7 @@ const register = async (req, res) => {
       [userId, fullName, email, phone, nationality, gender, dateOfBirth, address, bloodGroup, region, emergencyContactName, emergencyContactPhone]
     );
 
-    // 5. Create medical history
+    // 4. Create medical history
     await client.query(
       `INSERT INTO patient_medical_history 
        (patient_id, ocular_history, systemic_conditions, current_medications, family_eye_history, allergies, updated_at) 
@@ -79,7 +91,7 @@ const register = async (req, res) => {
       [userId, ocularHistory, systemicConditions, currentMedications, familyEyeHistory, allergies]
     );
 
-    // 6. Assign role (Check if admin)
+    // 5. Assign role (Check if admin)
     /** @type {any} */
     const isAdminEmail = await client.query('SELECT * FROM pending_admin_emails WHERE email = $1', [email]);
     let role = 'user';
@@ -95,92 +107,29 @@ const register = async (req, res) => {
 
     await client.query('COMMIT');
 
+    // The draft is one-time use: consume it so it can never be replayed.
+    deleteDraft(draftRef);
+
     // Generate Token for auto-login after registration
-    const payload = { id: userId, role: role };
+    const payload = { id: userId, role: role, jti: crypto.randomUUID() };
     const token = jwt.sign(payload, process.env.JWT_SECRET || 'secret', { expiresIn: '1d' });
 
-    // Notification Logic (Async)
-    try {
-      const message = `Welcome to Nova Eye Care, ${fullName}! Your account has been successfully created.`;
-      if (phone) await sendSMS(phone, message);
-      
-      await sendEmail({
-        to: email,
-        subject: 'Welcome to Nova Eye Care',
-        html: `
-          <div style="font-family: 'Inter', system-ui, -apple-system, sans-serif; max-width: 600px; margin: 20px auto; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; background-color: #ffffff; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);">
-            <div style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 40px 30px; text-align: center; color: #ffffff;">
-              <h1 style="margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.5px;">Welcome to Nova Eye Care!</h1>
-              <p style="margin: 8px 0 0 0; font-size: 16px; color: #94a3b8; font-weight: 500;">Your portal to healthier, brighter vision</p>
-            </div>
-            
-            <div style="padding: 40px 30px; color: #334155; line-height: 1.6; font-size: 15px;">
-              <p style="margin-top: 0; font-size: 16px;">Hello <strong style="color: #0f172a;">${fullName}</strong>,</p>
-              <p>Your account has been successfully created. We are excited to partner with you in managing your eye care and vision wellness.</p>
-              
-              <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin: 24px 0;">
-                <h3 style="margin: 0 0 10px 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px; color: #64748b; font-weight: 700;">Account Details</h3>
-                <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-                  <tr>
-                    <td style="padding: 6px 0; color: #64748b; width: 120px;">Email Address</td>
-                    <td style="padding: 6px 0; color: #0f172a; font-weight: 600;">${email}</td>
-                  </tr>
-                </table>
-              </div>
+    // SEC-02: deliver the session as an HttpOnly cookie (also returned in the body
+    // during the documented migration window for clients that cannot use cookies).
+    setSessionCookie(res, token);
 
-              <div style="margin: 32px 0;">
-                <h3 style="margin: 0 0 16px 0; font-size: 15px; color: #0f172a; border-bottom: 1px solid #f1f5f9; padding-bottom: 8px; font-weight: 700;">What you can do next:</h3>
-                
-                <table style="width: 100%; border-collapse: collapse; margin-bottom: 16px;">
-                  <tr>
-                    <td style="vertical-align: top; width: 50px; padding-right: 14px;">
-                      <div style="background-color: #eff6ff; color: #2563eb; border-radius: 8px; padding: 6px 0; width: 32px; height: 32px; text-align: center; font-weight: 800; font-size: 14px;">1</div>
-                    </td>
-                    <td>
-                      <h4 style="margin: 0 0 4px 0; font-size: 14px; color: #0f172a; font-weight: 700;">Book Appointments</h4>
-                      <p style="margin: 0; font-size: 13px; color: #64748b;">Schedule comprehensive exams, general consults, or DVLA eye tests.</p>
-                    </td>
-                  </tr>
-                </table>
-
-                <table style="width: 100%; border-collapse: collapse; margin-bottom: 16px;">
-                  <tr>
-                    <td style="vertical-align: top; width: 50px; padding-right: 14px;">
-                      <div style="background-color: #eff6ff; color: #2563eb; border-radius: 8px; padding: 6px 0; width: 32px; height: 32px; text-align: center; font-weight: 800; font-size: 14px;">2</div>
-                    </td>
-                    <td>
-                      <h4 style="margin: 0 0 4px 0; font-size: 14px; color: #0f172a; font-weight: 700;">View Medical Records</h4>
-                      <p style="margin: 0; font-size: 13px; color: #64748b;">Access your diagnostic reports, ocular history, and prescriptions securely.</p>
-                    </td>
-                  </tr>
-                </table>
-              </div>
-
-              <div style="text-align: center; margin: 36px 0 12px 0;">
-                <a href="${process.env.FRONTEND_URL || 'http://localhost:5173'}/login" style="display: inline-block; background-color: #2563eb; color: #ffffff; font-weight: 700; font-size: 15px; padding: 14px 32px; border-radius: 10px; text-decoration: none; box-shadow: 0 4px 6px -1px rgba(37, 99, 235, 0.2);">
-                  Sign In to Patient Portal
-                </a>
-              </div>
-            </div>
-
-            <div style="background-color: #f8fafc; border-top: 1px solid #f1f5f9; padding: 30px; text-align: center; font-size: 12px; color: #64748b; line-height: 1.5;">
-              <p style="margin: 0 0 8px 0; font-weight: 600; color: #475569;">Nova Eye Care Portal</p>
-              <p style="margin: 0;">If you have any questions, please contact our support team or reply directly to this email.</p>
-              <p style="margin: 12px 0 0 0; font-size: 11px; color: #94a3b8;">&copy; 2026 Nova Eye Care. All rights reserved.</p>
-            </div>
-          </div>
-        `
-      });
-    } catch (notifyErr) {
-      console.error('Registration notification failed:', notifyErr);
-    }
-
-    // Admin Notification for new user
-    notifyAdmins(
-      'New User Registered',
-      `${fullName} (${email}) has just created an account.`,
-      'user_activity'
-    );
+    // Emit domain event for multi-channel onboarding (Welcome SMS, Welcome Email, In-app notice, Admin alert, Audit log)
+    eventBus.emitAsync(EventTypes.USER_REGISTERED, {
+      user: {
+        id: userId,
+        email: newUser.rows[0].email,
+        fullName,
+        phone,
+        role
+      },
+      requestId: req.id,
+      ip: req.ip
+    });
 
     res.status(201).json({
       token,
@@ -200,6 +149,20 @@ const register = async (req, res) => {
   }
 };
 
+/**
+ * Return the pending registration draft (excluding the password) so the user can
+ * review and edit details after navigating back. The opaque reference is unguessable
+ * and short-lived, so this does not expose another patient's data.
+ */
+const getRegistrationDraft = (req, res) => {
+  const draft = getDraft(req.params.ref, 'signup');
+  if (!draft) {
+    return res.status(404).json({ message: 'Your registration session has expired. Please sign up again.' });
+  }
+  const { passwordHash, ...safe } = draft.data;
+  res.json(safe);
+};
+
 const login = async (req, res) => {
   const { email, password } = req.body;
 
@@ -216,10 +179,11 @@ const login = async (req, res) => {
     const user = await db.query(userQuery, [email]);
     
     if (user.rows.length === 0) {
-      logAuditEvent({
-        action: 'LOGIN_FAILED_UNKNOWN_USER',
-        details: { email },
-        req
+      eventBus.emitAsync(EventTypes.USER_LOGIN_FAILED, {
+        email,
+        isUnknownUser: true,
+        requestId: req.id,
+        ip: req.ip
       });
       return res.status(400).json({ message: 'Invalid credentials' });
     }
@@ -250,11 +214,13 @@ const login = async (req, res) => {
           `UPDATE users SET failed_login_attempts = $1, locked_until = NOW() + INTERVAL '15 minutes' WHERE id = $2`,
           [currentAttempts, userData.id]
         );
-        logAuditEvent({
+        eventBus.emitAsync(EventTypes.USER_LOCKED, {
           userId: userData.id,
-          action: 'ACCOUNT_LOCKED',
-          details: { email, attempts: currentAttempts, lockDuration: '15 minutes' },
-          req
+          email,
+          attempts: currentAttempts,
+          lockDuration: '15 minutes',
+          requestId: req.id,
+          ip: req.ip
         });
         return res.status(423).json({
           message: 'Account locked for 15 minutes due to 5 consecutive failed login attempts.'
@@ -264,11 +230,13 @@ const login = async (req, res) => {
           `UPDATE users SET failed_login_attempts = $1 WHERE id = $2`,
           [currentAttempts, userData.id]
         );
-        logAuditEvent({
+        eventBus.emitAsync(EventTypes.USER_LOGIN_FAILED, {
           userId: userData.id,
-          action: 'LOGIN_FAILED',
-          details: { email, attempts: currentAttempts, attemptsRemaining: 5 - currentAttempts },
-          req
+          email,
+          attempts: currentAttempts,
+          attemptsRemaining: 5 - currentAttempts,
+          requestId: req.id,
+          ip: req.ip
         });
         const remaining = 5 - currentAttempts;
         return res.status(400).json({
@@ -285,19 +253,24 @@ const login = async (req, res) => {
       );
     }
 
-    logAuditEvent({
+    eventBus.emitAsync(EventTypes.USER_LOGIN_SUCCESS, {
       userId: userData.id,
-      action: 'LOGIN_SUCCESS',
-      details: { email: userData.email, role: userData.role },
-      req
+      email: userData.email,
+      role: userData.role,
+      requestId: req.id,
+      ip: req.ip
     });
 
     const payload = {
       id: userData.id,
-      role: userData.role
+      role: userData.role,
+      jti: crypto.randomUUID()
     };
 
     const token = jwt.sign(payload, process.env.JWT_SECRET || 'secret', { expiresIn: '1d' });
+
+    // SEC-02: rotate the session on authentication and deliver it as an HttpOnly cookie.
+    setSessionCookie(res, token);
 
     // Admin Notification for user login
     notifyAdmins(
@@ -349,6 +322,19 @@ const getMe = async (req, res) => {
     console.error(err);
     res.status(500).send('Server error');
   }
+};
+
+const logout = (req, res) => {
+  // SEC-02: revoke this session server-side and clear the HttpOnly cookie.
+  try {
+    if (req.user && req.user.jti) {
+      revokeJti(req.user.jti);
+    }
+  } catch (err) {
+    console.error('logout revoke error:', err.message);
+  }
+  clearSessionCookie(res);
+  res.json({ success: true, message: 'Signed out successfully' });
 };
 
 const adminCreateUser = async (req, res) => {
@@ -469,6 +455,9 @@ const adminResetPassword = async (req, res) => {
       [hashedPassword, userId]
     );
 
+    // SEC-02: revoke any active sessions for the affected account.
+    invalidateUserSessions(userId);
+
     logAuditEvent({
       userId: req.user.id,
       action: 'ADMIN_PASSWORD_RESET',
@@ -511,6 +500,9 @@ const updatePassword = async (req, res) => {
 
     await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hashedPassword, req.user.id]);
 
+    // SEC-02: revoke all existing sessions after a credential change.
+    invalidateUserSessions(req.user.id);
+
     res.json({ message: 'Password updated successfully' });
   } catch (err) {
     console.error(err);
@@ -541,42 +533,7 @@ const getCaptcha = (req, res) => {
   }
 };
 
-const sendOtp = async (req, res) => {
-  const { email, phone, captchaToken, captchaAnswer, channel } = req.body;
-
-  if (!email) {
-    return res.status(400).json({ message: 'Email is required' });
-  }
-
-  if (!phone) {
-    return res.status(400).json({ message: 'Phone number is required' });
-  }
-
-  // 1. Verify captcha bypassed
-
-
-  // 2. Check if user already exists
-  try {
-    const userExists = await db.query('SELECT * FROM users WHERE email = $1', [email]);
-    if (userExists.rows.length > 0) {
-      return res.status(400).json({ message: 'User already exists with this email' });
-    }
-
-    /** @type {any} */
-    const phoneExists = await db.query('SELECT * FROM profiles WHERE phone = $1', [phone]);
-    if (phoneExists.rows.length > 0) {
-      return res.status(400).json({ message: 'Phone number is already registered' });
-    }
-  } catch (err) {
-    console.error('Check user error:', err);
-    return res.status(500).json({ message: 'Server error' });
-  }
-
-  // 3. Generate 6-digit OTP
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  console.log(`[OTP] Generated OTP for ${phone} (${email}): ${otp}`);
-
-  // 4. Send OTP via SMS alone
+const deliverSignupOtp = async (phone, email, otp) => {
   const message = `Your Nova Eye Care OTP verification code is: ${otp}. It is valid for 10 minutes.`;
   const smsResult = await sendSMS(phone, message);
 
@@ -585,22 +542,117 @@ const sendOtp = async (req, res) => {
     const friendlyError = smsResult.error?.includes('DS_REJECTED_SENDER')
       ? 'SMS Sender ID is awaiting registration/approval on SMSOnlineGH. Please check your SMS provider.'
       : (smsResult.error || smsResult.message || 'Failed to deliver SMS verification code');
-    return res.status(400).json({ 
-      message: friendlyError,
-      error: smsResult.error
+    return { success: false, message: friendlyError, error: smsResult.error };
+  }
+
+  if (email) {
+    // Best-effort email copy; SMS remains the primary channel.
+    sendEmail({
+      to: email,
+      subject: 'Your Nova Eye Care Verification Code',
+      html: `
+        <div style="font-family: sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #eaeaea; border-radius: 8px;">
+          <h2 style="color: #0070f3; text-align: center;">Nova Eye Care Portal</h2>
+          <hr style="border: 0; border-top: 1px solid #eaeaea; margin: 20px 0;" />
+          <p>Please use the verification code below to confirm your Nova Eye Care registration:</p>
+          <div style="background-color: #f0f7ff; border: 1px dashed #0070f3; padding: 15px; text-align: center; font-size: 24px; font-weight: bold; letter-spacing: 4px; color: #0070f3; margin: 20px 0; border-radius: 4px;">
+            ${otp}
+          </div>
+          <p style="font-size: 13px; color: #666;">This code is valid for 10 minutes. If you did not request this, please ignore this email.</p>
+        </div>
+      `
+    }).catch((err) => console.error('Send OTP Email error:', err.message));
+  }
+
+  return { success: true };
+};
+
+/**
+ * Start or resume a patient registration.
+ *
+ * SEC-01: the full pending profile (including the password, hashed with bcrypt) and the
+ * OTP code are stored only in a short-lived server-side draft. The client receives an
+ * opaque reference — never the password, contact details, clinical history or the OTP.
+ */
+const sendOtp = async (req, res) => {
+  const {
+    email, phone, draftRef,
+    password, fullName,
+    nationality, gender, dateOfBirth, address, bloodGroup, region, emergencyContactName, emergencyContactPhone,
+    ocularHistory, systemicConditions, currentMedications, familyEyeHistory, allergies
+  } = req.body;
+
+  // Resume path: regenerate the OTP for an existing (unexpired) registration draft.
+  if (draftRef) {
+    const draft = getDraft(draftRef, 'signup');
+    if (!draft) {
+      return res.status(400).json({ message: 'Your registration session has expired. Please sign up again.' });
+    }
+    const otp = generateOtp();
+    const delivery = await deliverSignupOtp(draft.data.phone, draft.data.email, otp);
+    if (!delivery.success) {
+      return res.status(400).json({ message: delivery.message, error: delivery.error });
+    }
+    refreshDraftOtp(draftRef, otp);
+    return res.json({ message: 'A new verification code has been sent via SMS.', draftRef, sentViaSMS: true, sentViaEmail: false });
+  }
+
+  if (!email) {
+    return res.status(400).json({ message: 'Email is required' });
+  }
+  if (!phone) {
+    return res.status(400).json({ message: 'Phone number is required' });
+  }
+  if (!fullName) {
+    return res.status(400).json({ message: 'Full name is required' });
+  }
+  if (!password || !PASSWORD_REGEX.test(password)) {
+    return res.status(400).json({
+      message: 'Password must be at least 8 characters and include uppercase, lowercase, a number, and a special character'
     });
   }
 
-  // 5. Create signed OTP token
-  const otpToken = jwt.sign(
-    { email, phone, otp },
-    process.env.JWT_SECRET || 'secret',
-    { expiresIn: '10m' }
-  );
+  const normalizedEmail = String(email).toLowerCase().trim();
+
+  try {
+    const userExists = await db.query('SELECT id FROM users WHERE email = $1', [normalizedEmail]);
+    if (userExists.rows.length > 0) {
+      return res.status(400).json({ message: 'User already exists with this email' });
+    }
+
+    /** @type {any} */
+    const phoneExists = await db.query('SELECT id FROM profiles WHERE phone = $1', [phone]);
+    if (phoneExists.rows.length > 0) {
+      return res.status(400).json({ message: 'Phone number is already registered' });
+    }
+  } catch (err) {
+    console.error('Check user error:', err);
+    return res.status(500).json({ message: 'Server error' });
+  }
+
+  const otp = generateOtp();
+
+  const salt = await bcrypt.genSalt(10);
+  const passwordHash = await bcrypt.hash(password, salt);
+
+  const newDraftRef = createDraft('signup', {
+    email: normalizedEmail,
+    phone,
+    fullName,
+    passwordHash,
+    nationality, gender, dateOfBirth, address, bloodGroup, region, emergencyContactName, emergencyContactPhone,
+    ocularHistory, systemicConditions, currentMedications, familyEyeHistory, allergies
+  }, otp);
+
+  const delivery = await deliverSignupOtp(phone, normalizedEmail, otp);
+  if (!delivery.success) {
+    deleteDraft(newDraftRef);
+    return res.status(400).json({ message: delivery.message, error: delivery.error });
+  }
 
   res.json({
     message: 'OTP sent via SMS successfully',
-    otpToken,
+    draftRef: newDraftRef,
     sentViaSMS: true,
     sentViaEmail: false
   });
@@ -647,8 +699,7 @@ const sendResetOtp = async (req, res) => {
     const phone = user.phone;
     const fullName = user.full_name || 'Nova Eye Care User';
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    console.log(`[Reset OTP] Generated Reset OTP for ${email}/${phone || 'no-phone'}: ${otp}`);
+    const otp = generateOtp();
 
     let sentViaSMS = false;
     let sentViaEmail = false;
@@ -703,20 +754,15 @@ const sendResetOtp = async (req, res) => {
       });
     }
 
-    const resetOtpToken = jwt.sign(
-      { userId: user.id, email, phone, otp },
-      process.env.JWT_SECRET || 'secret',
-      { expiresIn: '10m' }
-    );
+    // SEC-01: keep the OTP server-side and hand the browser only an opaque reference.
+    const resetRef = createDraft('reset', { userId: user.id, email, phone }, otp);
 
-    const responsePayload = {
+    res.json({
       message: 'OTP sent successfully',
-      resetOtpToken,
+      resetRef,
       sentViaEmail,
       sentViaSMS
-    };
-
-    res.json(responsePayload);
+    });
   } catch (err) {
     console.error('sendResetOtp error:', err);
     res.status(500).json({ message: 'Server error occurred' });
@@ -724,56 +770,74 @@ const sendResetOtp = async (req, res) => {
 };
 
 const verifyResetOtp = async (req, res) => {
-  const { resetOtpToken, otp } = req.body;
+  const { resetRef, otp } = req.body;
 
-  if (!resetOtpToken || !otp) {
-    return res.status(400).json({ message: 'Token and OTP are required' });
+  if (!resetRef || !otp) {
+    return res.status(400).json({ message: 'Verification reference and OTP are required' });
   }
 
-  try {
-    /** @type {any} */
-    const decoded = jwt.verify(resetOtpToken, process.env.JWT_SECRET || 'secret');
-    if (decoded.otp !== otp) {
-      return res.status(400).json({ message: 'Invalid OTP code' });
-    }
-
-    res.json({ success: true, message: 'OTP verified successfully' });
-  } catch (err) {
-    console.error('verifyResetOtp error:', err);
-    res.status(400).json({ message: 'OTP code expired or invalid. Please request a new one.' });
+  const draft = getDraft(resetRef, 'reset');
+  if (!draft) {
+    return res.status(400).json({ message: 'OTP code expired or invalid. Please request a new one.' });
   }
+
+  if (draft.otp !== String(otp)) {
+    return res.status(400).json({ message: 'Invalid OTP code' });
+  }
+
+  // Consume the OTP immediately so it cannot be replayed, then issue a short-lived,
+  // single-use authorization for the password change step.
+  deleteDraft(resetRef);
+
+  const resetToken = jwt.sign(
+    { userId: draft.data.userId, purpose: 'reset', jti: crypto.randomUUID() },
+    process.env.JWT_SECRET || 'secret',
+    { expiresIn: '10m' }
+  );
+
+  res.json({ success: true, message: 'OTP verified successfully', resetToken });
 };
 
 const resetPassword = async (req, res) => {
-  const { resetOtpToken, otp, newPassword } = req.body;
+  const { resetToken, newPassword } = req.body;
 
-  if (!resetOtpToken || !otp || !newPassword) {
-    return res.status(400).json({ message: 'Token, OTP, and new password are required' });
+  if (!resetToken || !newPassword) {
+    return res.status(400).json({ message: 'Reset authorization and new password are required' });
   }
 
-  const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]).{8,}$/;
-  if (!passwordRegex.test(newPassword)) {
-    return res.status(400).json({ 
-      message: 'Password must be at least 8 characters and include uppercase, lowercase, a number, and a special character' 
+  if (!PASSWORD_REGEX.test(newPassword)) {
+    return res.status(400).json({
+      message: 'Password must be at least 8 characters and include uppercase, lowercase, a number, and a special character'
     });
   }
 
   try {
     /** @type {any} */
-    const decoded = jwt.verify(resetOtpToken, process.env.JWT_SECRET || 'secret');
-    if (decoded.otp !== otp) {
-      return res.status(400).json({ message: 'Invalid OTP code' });
+    const decoded = jwt.verify(resetToken, process.env.JWT_SECRET || 'secret');
+    if (decoded.purpose !== 'reset' || !decoded.userId) {
+      return res.status(400).json({ message: 'Invalid reset authorization.' });
+    }
+    if (isResetTokenUsed(decoded.jti)) {
+      return res.status(400).json({ message: 'This reset authorization has already been used. Please request a new code.' });
     }
 
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hashedPassword, decoded.userId]);
+    await db.query(
+      'UPDATE users SET password_hash = $1, failed_login_attempts = 0, locked_until = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+      [hashedPassword, decoded.userId]
+    );
+
+    markResetTokenUsed(decoded.jti);
+
+    // SEC-02: revoke all active sessions for the account after a password reset.
+    invalidateUserSessions(decoded.userId);
 
     res.json({ success: true, message: 'Password reset successfully' });
   } catch (err) {
-    console.error('resetPassword error:', err);
-    res.status(400).json({ message: 'OTP code expired or invalid. Please request a new one.' });
+    console.error('resetPassword error:', err.message);
+    res.status(400).json({ message: 'Reset authorization expired or invalid. Please request a new code.' });
   }
 };
 
@@ -942,8 +1006,11 @@ const googleLogin = async (req, res) => {
       await client.query('COMMIT');
 
       // Generate local JWT token for session
-      const tokenPayload = { id: userId, role: role };
+      const tokenPayload = { id: userId, role: role, jti: crypto.randomUUID() };
       const localToken = jwt.sign(tokenPayload, process.env.JWT_SECRET || 'secret', { expiresIn: '1d' });
+
+      // SEC-02: deliver the session as an HttpOnly cookie.
+      setSessionCookie(res, localToken);
 
       // Notify Admins for login
       notifyAdmins(
@@ -977,7 +1044,9 @@ const googleLogin = async (req, res) => {
 
 module.exports = { 
   register, 
+  getRegistrationDraft,
   login, 
+  logout,
   getMe, 
   adminCreateUser, 
   adminResetPassword, 

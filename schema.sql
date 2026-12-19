@@ -129,9 +129,10 @@ CREATE TABLE IF NOT EXISTS patient_medical_history (
 -- 6. Notifications & Knowledge Base
 CREATE TABLE IF NOT EXISTS notifications (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    patient_id UUID REFERENCES profiles(id) ON DELETE CASCADE,
+    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
     staff_id UUID REFERENCES profiles(id) ON DELETE SET NULL,
-    type TEXT DEFAULT 'individual',
+    type TEXT DEFAULT 'info',
+    title TEXT,
     message TEXT NOT NULL,
     is_read BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -175,6 +176,19 @@ CREATE TABLE IF NOT EXISTS user_device_tokens (
     UNIQUE(user_id, token)
 );
 CREATE INDEX IF NOT EXISTS idx_user_device_tokens_user ON user_device_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id SERIAL PRIMARY KEY,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    action TEXT NOT NULL,
+    details JSONB,
+    ip TEXT,
+    request_id VARCHAR(64),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id);
 
 -- Helper Triggers / Functions (Ported for Neon)
 CREATE OR REPLACE FUNCTION set_updated_at()

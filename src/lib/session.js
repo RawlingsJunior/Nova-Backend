@@ -1,0 +1,127 @@
+const crypto = require('crypto');
+
+/**
+ * SEC-02 — server-managed session credentials.
+ *
+ * The session JWT is delivered in an HttpOnly cookie so it is never readable by
+ * JavaScript. A companion, deliberately JS-readable CSRF cookie carries a random
+ * double-submit token (not a secret) that the SPA echoes back in a header.
+ *
+ * Cookie attributes are configurable for the deployment topology:
+ *   COOKIE_SAMESITE  'lax' (default, same-site) | 'none' (cross-site, needs HTTPS)
+ *   COOKIE_DOMAIN    e.g. '.novaeyecareservice.com'
+ *   COOKIE_SECURE    'true' forces Secure in non-production
+ */
+
+const SESSION_COOKIE = 'nova_session';
+const CSRF_COOKIE = 'nova_csrf';
+const SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 1 day — matches the JWT expiry
+
+const isSecure = () =>
+  process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true';
+
+const sameSitePolicy = () => (process.env.COOKIE_SAMESITE || 'lax').toLowerCase();
+
+const baseCookieOptions = () => {
+  /** @type {Record<string, unknown>} */
+  const opts = {
+    httpOnly: true,
+    secure: isSecure(),
+    sameSite: sameSitePolicy(),
+    path: '/'
+  };
+  if (process.env.COOKIE_DOMAIN) opts.domain = process.env.COOKIE_DOMAIN;
+  return opts;
+};
+
+const setSessionCookie = (res, token) => {
+  res.cookie(SESSION_COOKIE, token, { ...baseCookieOptions(), maxAge: SESSION_MAX_AGE_MS });
+  // Double-submit CSRF token — readable by the SPA on purpose, it is not a secret.
+  res.cookie(CSRF_COOKIE, crypto.randomBytes(24).toString('hex'), {
+    ...baseCookieOptions(),
+    httpOnly: false,
+    maxAge: SESSION_MAX_AGE_MS
+  });
+};
+
+const clearSessionCookie = (res) => {
+  res.clearCookie(SESSION_COOKIE, baseCookieOptions());
+  res.clearCookie(CSRF_COOKIE, { ...baseCookieOptions(), httpOnly: false });
+};
+
+/** Minimal cookie header parser so we do not depend on an extra package. */
+const parseCookies = (req) => {
+  const header = req.headers && req.headers.cookie;
+  /** @type {Record<string, string>} */
+  const out = {};
+  if (!header) return out;
+  header.split(';').forEach((pair) => {
+    const idx = pair.indexOf('=');
+    if (idx === -1) return;
+    const key = pair.slice(0, idx).trim();
+    if (!key) return;
+    try {
+      out[key] = decodeURIComponent(pair.slice(idx + 1).trim());
+    } catch {
+      out[key] = pair.slice(idx + 1).trim();
+    }
+  });
+  return out;
+};
+
+// --- Server-side revocation (logout + password change) -------------------------
+/** @type {Map<string, number>} jti -> expiry (epoch ms) */
+const revokedJtis = new Map();
+/** @type {Map<string, number>} userId -> epoch seconds; sessions issued before this are invalid */
+const userInvalidBefore = new Map();
+
+const revokeJti = (jti, expiresAtMs) => {
+  if (!jti) return;
+  revokedJtis.set(jti, expiresAtMs || Date.now() + SESSION_MAX_AGE_MS);
+};
+
+const isJtiRevoked = (jti) => {
+  if (!jti) return false;
+  const exp = revokedJtis.get(jti);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    revokedJtis.delete(jti);
+    return false;
+  }
+  return true;
+};
+
+/** Invalidate every existing session for a user (used after a password change/reset). */
+const invalidateUserSessions = (userId) => {
+  if (!userId) return;
+  userInvalidBefore.set(String(userId), Math.floor(Date.now() / 1000));
+};
+
+const isSessionValid = (decoded) => {
+  if (!decoded) return false;
+  if (isJtiRevoked(decoded.jti)) return false;
+  const invalidBefore = userInvalidBefore.get(String(decoded.id));
+  if (invalidBefore && (decoded.iat || 0) < invalidBefore) return false;
+  return true;
+};
+
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [jti, exp] of revokedJtis) {
+    if (exp <= now) revokedJtis.delete(jti);
+  }
+}, 5 * 60 * 1000);
+if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
+module.exports = {
+  SESSION_COOKIE,
+  CSRF_COOKIE,
+  SESSION_MAX_AGE_MS,
+  setSessionCookie,
+  clearSessionCookie,
+  parseCookies,
+  revokeJti,
+  isJtiRevoked,
+  invalidateUserSessions,
+  isSessionValid
+};

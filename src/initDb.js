@@ -130,8 +130,24 @@ const initializeDatabase = async () => {
         action TEXT NOT NULL,
         details JSONB,
         ip TEXT,
+        request_id VARCHAR(64),
         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id VARCHAR(64);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id);
+    `);
+
+    // Ensure notifications table columns user_id and title exist
+    await db.query(`
+      DO $$ 
+      BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'notifications' AND column_name = 'patient_id') THEN
+          ALTER TABLE notifications RENAME COLUMN patient_id TO user_id;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'notifications' AND column_name = 'title') THEN
+          ALTER TABLE notifications ADD COLUMN title TEXT;
+        END IF;
+      END $$;
     `);
 
     // Ensure user_device_tokens table exists for FCM push notifications

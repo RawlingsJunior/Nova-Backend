@@ -1,5 +1,29 @@
 const jwt = require('jsonwebtoken');
 const logger = require('../lib/logger');
+const { parseCookies, SESSION_COOKIE, isSessionValid } = require('../lib/session');
+
+/**
+ * Resolve the session credential from the HttpOnly cookie (preferred) or, during the
+ * documented migration window, from a Bearer Authorization header.
+ */
+const extractToken = (req) => {
+  const authHeader = req.header('Authorization');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return { token: authHeader.slice(7), source: 'bearer' };
+  }
+  const cookies = parseCookies(req);
+  if (cookies[SESSION_COOKIE]) {
+    return { token: cookies[SESSION_COOKIE], source: 'cookie' };
+  }
+  return { token: null, source: null };
+};
+
+const attachUser = (req, decoded) => {
+  req.user = decoded;
+  const userRole = (decoded.role || 'patient').toLowerCase();
+  req.user.role = userRole;
+  req.user.permissions = ROLE_PERMISSIONS[userRole] || ROLE_PERMISSIONS.patient;
+};
 
 const ROLE_PERMISSIONS = {
   super_admin: ['*'],
@@ -36,8 +60,7 @@ const ROLE_PERMISSIONS = {
  * Standard JWT Authentication Middleware
  */
 const authMiddleware = (req, res, next) => {
-  const authHeader = req.header('Authorization');
-  const token = authHeader?.replace('Bearer ', '');
+  const { token, source } = extractToken(req);
 
   if (!token) {
     return res.status(401).json({ 
@@ -48,12 +71,17 @@ const authMiddleware = (req, res, next) => {
 
   try {
     const decoded = /** @type {any} */ (jwt.verify(token, process.env.JWT_SECRET || 'secret'));
-    (/** @type {any} */ (req)).user = decoded;
-    
-    // Assign permissions to request based on role
-    const userRole = (decoded.role || 'patient').toLowerCase();
-    (/** @type {any} */ (req)).user.role = userRole;
-    (/** @type {any} */ (req)).user.permissions = ROLE_PERMISSIONS[userRole] || ROLE_PERMISSIONS.patient;
+
+    // Reject revoked sessions (logout) and sessions invalidated by a password change.
+    if (!isSessionValid(decoded)) {
+      return res.status(401).json({
+        error: 'SESSION_REVOKED',
+        message: 'Your session is no longer valid. Please sign in again.'
+      });
+    }
+
+    attachUser(/** @type {any} */ (req), decoded);
+    (/** @type {any} */ (req)).sessionSource = source;
 
     next();
   } catch (err) {
@@ -74,8 +102,7 @@ const authMiddleware = (req, res, next) => {
  * Optional Authentication (continues as guest if token not provided)
  */
 const optionalAuthMiddleware = (req, res, next) => {
-  const authHeader = req.header('Authorization');
-  const token = authHeader?.replace('Bearer ', '');
+  const { token, source } = extractToken(req);
 
   if (!token) {
     return next();
@@ -83,10 +110,12 @@ const optionalAuthMiddleware = (req, res, next) => {
 
   try {
     const decoded = /** @type {any} */ (jwt.verify(token, process.env.JWT_SECRET || 'secret'));
-    (/** @type {any} */ (req)).user = decoded;
-    const userRole = (decoded.role || 'patient').toLowerCase();
-    (/** @type {any} */ (req)).user.role = userRole;
-    (/** @type {any} */ (req)).user.permissions = ROLE_PERMISSIONS[userRole] || ROLE_PERMISSIONS.patient;
+    if (isSessionValid(decoded)) {
+      attachUser(/** @type {any} */ (req), decoded);
+      (/** @type {any} */ (req)).sessionSource = source;
+    } else {
+      (/** @type {any} */ (req)).user = null;
+    }
   } catch (err) {
     // Proceed as unauthenticated guest
     (/** @type {any} */ (req)).user = null;

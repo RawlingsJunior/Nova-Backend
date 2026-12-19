@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { logAuditEvent } = require('../lib/auditLogger');
+const { eventBus, EventTypes } = require('../events');
 
 // Admin: get all reviews
 const getReviews = async (req, res) => {
@@ -39,11 +40,11 @@ const createReview = async (req, res) => {
     /** @type {any} */
     const newReview = result.rows[0];
 
-    logAuditEvent({
-      userId,
-      action: 'REVIEW_SUBMITTED',
-      details: { reviewId: newReview.id, authorName, rating },
-      req
+    eventBus.emitAsync(EventTypes.REVIEW_SUBMITTED, {
+      review: newReview,
+      user: req.user,
+      requestId: req.id,
+      ip: req.ip
     });
 
     res.status(201).json(newReview);
@@ -107,11 +108,12 @@ const updateReviewStatus = async (req, res) => {
       return res.status(404).json({ message: 'Review not found' });
     }
 
-    logAuditEvent({
-      userId: req.user ? req.user.id : null,
-      action: approved ? 'REVIEW_APPROVED' : 'REVIEW_REJECTED',
-      details: { reviewId: id, approved },
-      req
+    eventBus.emitAsync(EventTypes.REVIEW_APPROVED, {
+      reviewId: id,
+      approved,
+      user: req.user,
+      requestId: req.id,
+      ip: req.ip
     });
 
     res.json(result.rows[0]);

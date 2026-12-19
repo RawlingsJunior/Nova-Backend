@@ -89,13 +89,13 @@ const getMetrics = async (req, res) => {
         }
       },
       sms: {
-        status: Boolean(process.env.ARKESEL_API_KEY) ? 'configured' : 'fallback_simulation',
-        provider: 'Arkesel SMS Gateway',
-        senderId: process.env.ARKESEL_SENDER_ID || 'NovaEyeCare'
+        status: Boolean(process.env.SMSONLINEGH_API_KEY) ? 'configured' : 'fallback_simulation',
+        provider: 'SMSOnlineGH',
+        senderId: process.env.SMSONLINEGH_SENDER_ID || 'NovaCare'
       },
       email: {
-        status: Boolean(process.env.EMAIL_USER && process.env.EMAIL_PASS) ? 'configured' : 'fallback_simulation',
-        provider: 'SMTP / Nodemailer'
+        status: Boolean(process.env.RESEND_API_KEY) ? 'configured' : 'fallback_simulation',
+        provider: 'Resend'
       }
     };
 
