@@ -1,7 +1,7 @@
 const { initializeApp, getApps, cert, applicationDefault } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { getMessaging } = require('firebase-admin/messaging');
-require('dotenv').config({ override: true });
+require('dotenv').config({ quiet: true });
 
 let isConfigured = false;
 /** @type {any} */

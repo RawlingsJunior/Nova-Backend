@@ -359,15 +359,22 @@ const getMe = async (req, res) => {
  */
 const mfaSetup = async (req, res) => {
   try {
+    const current = await db.query('SELECT mfa_enabled, mfa_secret FROM users WHERE id = $1', [req.user.id]);
+    const user = current.rows[0];
+    if (!user) return res.status(404).json({ message: 'User not found' });
+    if (user.mfa_enabled && !verifyToken(user.mfa_secret, req.body?.currentCode)) {
+      return res.status(400).json({ message: 'Enter your current authenticator code before replacing MFA.' });
+    }
     const secret = generateSecret();
     /** @type {any} */
     const result = await db.query(
-      `UPDATE users SET mfa_secret = $1, mfa_enabled = FALSE, updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2 RETURNING email, mfa_enabled`,
-      [secret, req.user.id]
+      `UPDATE users SET mfa_pending_secret = $1, mfa_pending_until = NOW() + INTERVAL '10 minutes'
+       WHERE id = $2 AND mfa_enabled = $3 AND mfa_secret IS NOT DISTINCT FROM $4
+       RETURNING email, mfa_enabled`,
+      [secret, req.user.id, user.mfa_enabled, user.mfa_secret]
     );
     if (result.rows.length === 0) {
-      return res.status(404).json({ message: 'User not found' });
+      return res.status(409).json({ message: 'MFA changed. Restart setup.' });
     }
     const accountName = result.rows[0].email;
     res.json({
@@ -386,18 +393,24 @@ const mfaEnable = async (req, res) => {
   const { code } = req.body;
   try {
     /** @type {any} */
-    const result = await db.query('SELECT mfa_secret, email FROM users WHERE id = $1', [req.user.id]);
+    const result = await db.query('SELECT mfa_pending_secret, email FROM users WHERE id = $1', [req.user.id]);
     if (result.rows.length === 0) {
       return res.status(404).json({ message: 'User not found' });
     }
-    const { mfa_secret: secret, email } = result.rows[0];
+    const { mfa_pending_secret: secret, email } = result.rows[0];
     if (!secret) {
       return res.status(400).json({ message: 'Start MFA setup before confirming a code' });
     }
     if (!verifyToken(secret, code)) {
       return res.status(400).json({ message: 'That code is not valid. Check your authenticator app and try again.' });
     }
-    await db.query('UPDATE users SET mfa_enabled = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [req.user.id]);
+    const activated = await db.query(
+      `UPDATE users SET mfa_enabled = TRUE, mfa_secret = mfa_pending_secret,
+       mfa_pending_secret = NULL, mfa_pending_until = NULL, updated_at = NOW()
+       WHERE id = $1 AND mfa_pending_secret = $2 AND mfa_pending_until > NOW()
+       RETURNING id`, [req.user.id, secret]
+    );
+    if (!activated.rows.length) return res.status(409).json({ message: 'Setup expired or changed. Restart setup.' });
     logAuditEvent({ userId: req.user.id, action: 'MFA_ENABLED', details: { email }, req });
     res.json({ enabled: true });
   } catch (err) {
@@ -421,10 +434,13 @@ const mfaDisable = async (req, res) => {
       return res.status(400).json({ message: 'Enter a valid code from your authenticator app to turn off MFA.' });
     }
 
-    await db.query(
-      'UPDATE users SET mfa_secret = NULL, mfa_enabled = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
-      [req.user.id]
+    const disabled = await db.query(
+      `UPDATE users SET mfa_secret = NULL, mfa_enabled = FALSE, mfa_pending_secret = NULL,
+       mfa_pending_until = NULL, updated_at = NOW()
+       WHERE id = $1 AND mfa_enabled = $2 AND mfa_secret IS NOT DISTINCT FROM $3 RETURNING id`,
+      [req.user.id, enabled, secret]
     );
+    if (!disabled.rows.length) return res.status(409).json({ message: 'MFA changed. Try again.' });
     if (enabled) {
       logAuditEvent({ userId: req.user.id, action: 'MFA_DISABLED', details: { email }, req });
     }

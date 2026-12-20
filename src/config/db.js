@@ -1,6 +1,6 @@
 const { Pool, neonConfig } = require('@neondatabase/serverless');
 const ws = require('ws');
-require('dotenv').config({ override: true });
+require('dotenv').config({ quiet: true });
 const logger = require('../lib/logger');
 
 // Configure Neon to use WebSockets in Node.js (bypasses port 5432 firewall restrictions)

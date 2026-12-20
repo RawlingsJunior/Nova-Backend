@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const crypto = require('crypto');
-require('dotenv').config({ override: true });
+require('dotenv').config({ quiet: true });
 /** @type {any} */
 const helmet = require('helmet');
 /** @type {any} */
