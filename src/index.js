@@ -36,6 +36,7 @@ require('./events');
 const DEFAULT_ALLOWED_ORIGINS = [
   'https://novaeyecareservice.com',
   'https://www.novaeyecareservice.com',
+  'https://admin.novaeyecareservice.com',
   'http://localhost:5173',
   'http://localhost:4173',
   'http://localhost:8080'
