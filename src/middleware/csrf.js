@@ -11,6 +11,23 @@ const { parseCookies, SESSION_COOKIE, CSRF_COOKIE } = require('../lib/session');
  */
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+/**
+ * Endpoints that establish or verify credentials *before* a session exists.
+ * CSRF protection exists to stop a third party from acting through an existing,
+ * ambient session; it must not guard the sign-in entry points themselves.
+ * Otherwise a stale/expired `nova_session` cookie is enough to lock the user out
+ * of signing in (silent 403 CSRF_TOKEN).
+ */
+const PRE_AUTH_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/google',
+  '/api/auth/mfa/verify',
+  '/api/auth/send-otp',
+  '/api/auth/send-reset-otp',
+  '/api/auth/verify-reset-otp'
+]);
+
 const getAllowedOrigins = () =>
   (process.env.ALLOWED_ORIGINS || '')
     .split(',')
@@ -19,6 +36,12 @@ const getAllowedOrigins = () =>
 
 const csrfProtection = (req, res, next) => {
   if (SAFE_METHODS.has(req.method)) {
+    return next();
+  }
+
+  // Sign-in / credential-establishment endpoints are not protected by an ambient
+  // session, so CSRF must not block them (see PRE_AUTH_PATHS above).
+  if (PRE_AUTH_PATHS.has(req.path)) {
     return next();
   }
 
