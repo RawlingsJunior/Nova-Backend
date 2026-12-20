@@ -321,7 +321,14 @@ const login = async (req, res) => {
   }
 };
 
-const getMe = async (req, res) => {
+const getMe = (req, res) => readSessionUser(req, res, false);
+const getSession = (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (!req.user?.id) return res.json(null);
+  return readSessionUser(req, res, true);
+};
+
+const readSessionUser = async (req, res, optional) => {
   try {
     const userQuery = `
       SELECT u.id, u.email, u.mfa_enabled, r.role, p.full_name, p.phone
@@ -333,17 +340,20 @@ const getMe = async (req, res) => {
     /** @type {any} */
     const user = await db.query(userQuery, [req.user.id]);
     
-    if (user.rows.length === 0) {
+    // Do not bootstrap a staff session from a stale role claim.
+    const current = user.rows.find(row => (row.role || 'patient') === req.user.role);
+    if (!current) {
+      if (optional) return res.json(null);
       return res.status(404).json({ message: 'User not found' });
     }
 
     res.json({
-      id: user.rows[0].id,
-      email: user.rows[0].email,
-      role: user.rows[0].role,
-      fullName: user.rows[0].full_name,
-      phone: user.rows[0].phone,
-      mfaEnabled: !!user.rows[0].mfa_enabled
+      id: current.id,
+      email: current.email,
+      role: current.role,
+      fullName: current.full_name,
+      phone: current.phone,
+      mfaEnabled: !!current.mfa_enabled
     });
   } catch (err) {
     console.error(err);
@@ -1268,6 +1278,7 @@ module.exports = {
   getRegistrationDraft,
   login, 
   logout,
+  getSession,
   getMe, 
   mfaSetup,
   mfaEnable,

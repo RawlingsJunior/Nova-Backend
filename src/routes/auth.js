@@ -5,6 +5,7 @@ const {
   getRegistrationDraft,
   login, 
   logout,
+  getSession,
   getMe, 
   mfaSetup,
   mfaEnable,
@@ -38,6 +39,9 @@ router.post('/logout', optionalAuthMiddleware, logout);
 
 // SEC-02: second factor of login — completes the challenge started by /login.
 router.post('/mfa/verify', mfaVerify);
+
+// Bootstrap the UI without treating a signed-out visitor as a failed login.
+router.get('/session', optionalAuthMiddleware, getSession);
 
 // Protected Auth Routes
 router.get('/me', authMiddleware, getMe);
