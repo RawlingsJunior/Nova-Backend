@@ -15,7 +15,9 @@ const crypto = require('crypto');
 
 const SESSION_COOKIE = 'nova_session';
 const CSRF_COOKIE = 'nova_csrf';
+const RESET_COOKIE = 'nova_reset';
 const SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 1 day — matches the JWT expiry
+const RESET_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes — matches the reset authorization
 
 const isSecure = () =>
   process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true';
@@ -47,6 +49,23 @@ const setSessionCookie = (res, token) => {
 const clearSessionCookie = (res) => {
   res.clearCookie(SESSION_COOKIE, baseCookieOptions());
   res.clearCookie(CSRF_COOKIE, { ...baseCookieOptions(), httpOnly: false });
+};
+
+/**
+ * SEC-01 — the single-use password-reset authorization is held in an HttpOnly cookie
+ * so it never touches JavaScript or browser storage. It is path-scoped to the auth
+ * API and cleared as soon as it is used or rejected.
+ */
+const setResetCookie = (res, token) => {
+  res.cookie(RESET_COOKIE, token, {
+    ...baseCookieOptions(),
+    maxAge: RESET_MAX_AGE_MS,
+    path: '/api/auth'
+  });
+};
+
+const clearResetCookie = (res) => {
+  res.clearCookie(RESET_COOKIE, { ...baseCookieOptions(), path: '/api/auth' });
 };
 
 /** Minimal cookie header parser so we do not depend on an extra package. */
@@ -116,9 +135,13 @@ if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 module.exports = {
   SESSION_COOKIE,
   CSRF_COOKIE,
+  RESET_COOKIE,
   SESSION_MAX_AGE_MS,
+  RESET_MAX_AGE_MS,
   setSessionCookie,
   clearSessionCookie,
+  setResetCookie,
+  clearResetCookie,
   parseCookies,
   revokeJti,
   isJtiRevoked,

@@ -157,6 +157,16 @@ app.use('/api', (req, res, next) => {
 app.use('/api/auth/login', authLimiter);
 app.use('/api/auth/register', authLimiter);
 app.use('/api/auth/update-password', authLimiter);
+// SEC-06 — throttle OTP issuance/verification and password-reset endpoints too.
+// These are public and unauthenticated, so without their own limiter they only
+// fall under the broad general API bucket (2000/15 min), which does not protect
+// against SMS-cost abuse or OTP brute-force.
+app.use('/api/auth/send-otp', authLimiter);
+app.use('/api/auth/send-reset-otp', authLimiter);
+app.use('/api/auth/verify-reset-otp', authLimiter);
+app.use('/api/auth/reset-password', authLimiter);
+// SEC-02 — throttle the TOTP second factor so 6-digit codes cannot be brute-forced.
+app.use('/api/auth/mfa/verify', authLimiter);
 app.use('/api/appointments', (req, res, next) => {
   if (req.method === 'POST') {
     return bookingLimiter(req, res, next);

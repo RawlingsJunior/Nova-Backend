@@ -6,6 +6,10 @@ const {
   login, 
   logout,
   getMe, 
+  mfaSetup,
+  mfaEnable,
+  mfaDisable,
+  mfaVerify,
   adminCreateUser, 
   adminResetPassword, 
   updatePassword,
@@ -32,9 +36,17 @@ router.post('/login', loginValidation, validate, login);
 router.post('/google', googleLogin);
 router.post('/logout', optionalAuthMiddleware, logout);
 
+// SEC-02: second factor of login — completes the challenge started by /login.
+router.post('/mfa/verify', mfaVerify);
+
 // Protected Auth Routes
 router.get('/me', authMiddleware, getMe);
 router.post('/update-password', authMiddleware, updatePassword);
+
+// SEC-02: opt-in TOTP MFA enrolment (self-service, any authenticated staff account).
+router.post('/mfa/setup', authMiddleware, mfaSetup);
+router.post('/mfa/enable', authMiddleware, mfaEnable);
+router.post('/mfa/disable', authMiddleware, mfaDisable);
 
 // Admin-only management
 router.post('/admin-create-user', authMiddleware, adminMiddleware, adminCreateUser);

@@ -21,9 +21,16 @@ const {
 const {
   setSessionCookie,
   clearSessionCookie,
+  setResetCookie,
+  clearResetCookie,
+  parseCookies,
+  RESET_COOKIE,
   revokeJti,
   invalidateUserSessions
 } = require('../lib/session');
+const { generateSecret, verifyToken, keyUri } = require('../lib/totp');
+
+const MFA_ISSUER = 'NOVA Eye Care';
 
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]).{8,}$/;
 
@@ -169,7 +176,7 @@ const login = async (req, res) => {
   try {
     // Get user with lockout columns and their role
     const userQuery = `
-      SELECT u.id, u.email, u.password_hash, u.failed_login_attempts, u.locked_until, r.role, p.full_name, p.phone
+      SELECT u.id, u.email, u.password_hash, u.failed_login_attempts, u.locked_until, u.mfa_enabled, r.role, p.full_name, p.phone
       FROM users u
       LEFT JOIN user_roles r ON u.id = r.user_id
       LEFT JOIN profiles p ON u.id = p.id
@@ -253,6 +260,24 @@ const login = async (req, res) => {
       );
     }
 
+    // SEC-02: when MFA is enabled, the password alone is not enough. Hand back a
+    // short-lived, single-purpose challenge token instead of a session — the client
+    // must complete the second factor at /auth/mfa/verify. No session cookie is set.
+    if (userData.mfa_enabled) {
+      const mfaToken = jwt.sign(
+        { id: userData.id, role: userData.role, purpose: 'mfa', jti: crypto.randomUUID() },
+        process.env.JWT_SECRET || 'secret',
+        { expiresIn: '5m' }
+      );
+      logAuditEvent({
+        userId: userData.id,
+        action: 'LOGIN_MFA_REQUIRED',
+        details: { email },
+        req
+      });
+      return res.json({ mfaRequired: true, mfaToken });
+    }
+
     eventBus.emitAsync(EventTypes.USER_LOGIN_SUCCESS, {
       userId: userData.id,
       email: userData.email,
@@ -298,7 +323,7 @@ const login = async (req, res) => {
 const getMe = async (req, res) => {
   try {
     const userQuery = `
-      SELECT u.id, u.email, r.role, p.full_name, p.phone
+      SELECT u.id, u.email, u.mfa_enabled, r.role, p.full_name, p.phone
       FROM users u
       LEFT JOIN user_roles r ON u.id = r.user_id
       LEFT JOIN profiles p ON u.id = p.id
@@ -316,11 +341,173 @@ const getMe = async (req, res) => {
       email: user.rows[0].email,
       role: user.rows[0].role,
       fullName: user.rows[0].full_name,
-      phone: user.rows[0].phone
+      phone: user.rows[0].phone,
+      mfaEnabled: !!user.rows[0].mfa_enabled
     });
   } catch (err) {
     console.error(err);
     res.status(500).send('Server error');
+  }
+};
+
+// --- SEC-02: opt-in TOTP MFA ---------------------------------------------------
+
+/**
+ * Step 1 of enrolment: mint a new secret and return the otpauth:// URI for the
+ * authenticator app. MFA stays DISABLED until a code is confirmed, so a
+ * half-finished enrolment can never lock anyone out.
+ */
+const mfaSetup = async (req, res) => {
+  try {
+    const secret = generateSecret();
+    /** @type {any} */
+    const result = await db.query(
+      `UPDATE users SET mfa_secret = $1, mfa_enabled = FALSE, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2 RETURNING email, mfa_enabled`,
+      [secret, req.user.id]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    const accountName = result.rows[0].email;
+    res.json({
+      secret,
+      otpauthUrl: keyUri(accountName, MFA_ISSUER, secret),
+      mfaEnabled: !!result.rows[0].mfa_enabled
+    });
+  } catch (err) {
+    console.error('mfaSetup error:', err.message);
+    res.status(500).json({ message: 'Could not start MFA setup' });
+  }
+};
+
+/** Step 2 of enrolment: confirm a generated code, then switch MFA on. */
+const mfaEnable = async (req, res) => {
+  const { code } = req.body;
+  try {
+    /** @type {any} */
+    const result = await db.query('SELECT mfa_secret, email FROM users WHERE id = $1', [req.user.id]);
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    const { mfa_secret: secret, email } = result.rows[0];
+    if (!secret) {
+      return res.status(400).json({ message: 'Start MFA setup before confirming a code' });
+    }
+    if (!verifyToken(secret, code)) {
+      return res.status(400).json({ message: 'That code is not valid. Check your authenticator app and try again.' });
+    }
+    await db.query('UPDATE users SET mfa_enabled = TRUE, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [req.user.id]);
+    logAuditEvent({ userId: req.user.id, action: 'MFA_ENABLED', details: { email }, req });
+    res.json({ enabled: true });
+  } catch (err) {
+    console.error('mfaEnable error:', err.message);
+    res.status(500).json({ message: 'Could not enable MFA' });
+  }
+};
+
+/** Turn MFA off. Requires a currently valid code so a hijacked session cannot disable it. */
+const mfaDisable = async (req, res) => {
+  const { code } = req.body;
+  try {
+    /** @type {any} */
+    const result = await db.query('SELECT mfa_secret, mfa_enabled, email FROM users WHERE id = $1', [req.user.id]);
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    const { mfa_secret: secret, mfa_enabled: enabled, email } = result.rows[0];
+
+    if (enabled && !verifyToken(secret, code)) {
+      return res.status(400).json({ message: 'Enter a valid code from your authenticator app to turn off MFA.' });
+    }
+
+    await db.query(
+      'UPDATE users SET mfa_secret = NULL, mfa_enabled = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = $1',
+      [req.user.id]
+    );
+    if (enabled) {
+      logAuditEvent({ userId: req.user.id, action: 'MFA_DISABLED', details: { email }, req });
+    }
+    res.json({ enabled: false });
+  } catch (err) {
+    console.error('mfaDisable error:', err.message);
+    res.status(500).json({ message: 'Could not disable MFA' });
+  }
+};
+
+/** Second factor of login: exchange the challenge token + TOTP code for a session. */
+const mfaVerify = async (req, res) => {
+  const { mfaToken, code } = req.body;
+  if (!mfaToken || !code) {
+    return res.status(400).json({ message: 'Verification code is required' });
+  }
+  try {
+    /** @type {any} */
+    let decoded;
+    try {
+      decoded = /** @type {any} */ (jwt.verify(mfaToken, process.env.JWT_SECRET || 'secret'));
+    } catch {
+      return res.status(401).json({ message: 'Your verification session expired. Please sign in again.' });
+    }
+    if (!decoded || decoded.purpose !== 'mfa') {
+      return res.status(401).json({ message: 'Invalid verification session. Please sign in again.' });
+    }
+
+    /** @type {any} */
+    const result = await db.query(
+      `SELECT u.id, u.email, u.mfa_secret, u.mfa_enabled, r.role, p.full_name, p.phone
+       FROM users u
+       LEFT JOIN user_roles r ON u.id = r.user_id
+       LEFT JOIN profiles p ON u.id = p.id
+       WHERE u.id = $1`,
+      [decoded.id]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    const userData = result.rows[0];
+    if (!userData.mfa_enabled || !userData.mfa_secret) {
+      return res.status(400).json({ message: 'MFA is not active for this account. Please sign in again.' });
+    }
+
+    if (!verifyToken(userData.mfa_secret, code)) {
+      eventBus.emitAsync(EventTypes.USER_LOGIN_FAILED, {
+        userId: userData.id,
+        email: userData.email,
+        reason: 'mfa_invalid',
+        requestId: req.id,
+        ip: req.ip
+      });
+      return res.status(400).json({ message: 'That code is not valid. Please try again.' });
+    }
+
+    const payload = { id: userData.id, role: userData.role, jti: crypto.randomUUID() };
+    const token = jwt.sign(payload, process.env.JWT_SECRET || 'secret', { expiresIn: '1d' });
+    setSessionCookie(res, token);
+
+    eventBus.emitAsync(EventTypes.USER_LOGIN_SUCCESS, {
+      userId: userData.id,
+      email: userData.email,
+      role: userData.role,
+      requestId: req.id,
+      ip: req.ip
+    });
+
+    logAuditEvent({ userId: userData.id, action: 'LOGIN_MFA_SUCCESS', details: { email: userData.email }, req });
+
+    res.json({
+      token,
+      user: {
+        id: userData.id,
+        email: userData.email,
+        role: userData.role,
+        fullName: userData.full_name,
+        phone: userData.phone
+      }
+    });
+  } catch (err) {
+    console.error('mfaVerify error:', err.message);
+    res.status(500).json({ message: 'Verification failed' });
   }
 };
 
@@ -789,17 +976,22 @@ const verifyResetOtp = async (req, res) => {
   // single-use authorization for the password change step.
   deleteDraft(resetRef);
 
+  // SEC-01: the reset authorization stays server-side. The browser receives only an
+  // HttpOnly cookie — no JavaScript-readable reset token is ever returned.
   const resetToken = jwt.sign(
     { userId: draft.data.userId, purpose: 'reset', jti: crypto.randomUUID() },
     process.env.JWT_SECRET || 'secret',
     { expiresIn: '10m' }
   );
+  setResetCookie(res, resetToken);
 
-  res.json({ success: true, message: 'OTP verified successfully', resetToken });
+  res.json({ success: true, message: 'OTP verified successfully' });
 };
 
 const resetPassword = async (req, res) => {
-  const { resetToken, newPassword } = req.body;
+  const { newPassword } = req.body;
+  // SEC-01: read the reset authorization from the HttpOnly cookie, never the request body.
+  const resetToken = parseCookies(req)[RESET_COOKIE];
 
   if (!resetToken || !newPassword) {
     return res.status(400).json({ message: 'Reset authorization and new password are required' });
@@ -815,9 +1007,11 @@ const resetPassword = async (req, res) => {
     /** @type {any} */
     const decoded = jwt.verify(resetToken, process.env.JWT_SECRET || 'secret');
     if (decoded.purpose !== 'reset' || !decoded.userId) {
+      clearResetCookie(res);
       return res.status(400).json({ message: 'Invalid reset authorization.' });
     }
     if (isResetTokenUsed(decoded.jti)) {
+      clearResetCookie(res);
       return res.status(400).json({ message: 'This reset authorization has already been used. Please request a new code.' });
     }
 
@@ -834,9 +1028,13 @@ const resetPassword = async (req, res) => {
     // SEC-02: revoke all active sessions for the account after a password reset.
     invalidateUserSessions(decoded.userId);
 
+    // SEC-01: the authorization is single-use — drop its cookie now.
+    clearResetCookie(res);
+
     res.json({ success: true, message: 'Password reset successfully' });
   } catch (err) {
     console.error('resetPassword error:', err.message);
+    clearResetCookie(res);
     res.status(400).json({ message: 'Reset authorization expired or invalid. Please request a new code.' });
   }
 };
@@ -939,7 +1137,7 @@ const googleLogin = async (req, res) => {
 
       // 1. Check if user exists in the database
       const userQuery = `
-        SELECT u.id, u.email, r.role, p.full_name
+        SELECT u.id, u.email, u.mfa_enabled, r.role, p.full_name
         FROM users u
         LEFT JOIN user_roles r ON u.id = r.user_id
         LEFT JOIN profiles p ON u.id = p.id
@@ -951,6 +1149,15 @@ const googleLogin = async (req, res) => {
       let nameToUse = fullName;
 
       if (userResult.rows.length > 0) {
+        // SEC-02: Google sign-in is a single factor. If the account opted into
+        // TOTP MFA, do not mint a session here — require the password +
+        // authenticator flow so the second factor cannot be bypassed.
+        if (userResult.rows[0].mfa_enabled) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({
+            message: 'This account has two-factor authentication enabled. Please sign in with your email and password to complete verification.'
+          });
+        }
         // User exists, log them in
         userId = userResult.rows[0].id;
         role = userResult.rows[0].role || 'user';
@@ -1048,6 +1255,10 @@ module.exports = {
   login, 
   logout,
   getMe, 
+  mfaSetup,
+  mfaEnable,
+  mfaDisable,
+  mfaVerify,
   adminCreateUser, 
   adminResetPassword, 
   updatePassword,
