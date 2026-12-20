@@ -41,7 +41,9 @@ const registerValidation = [
 ];
 
 const loginValidation = [
-  body('email').isEmail().withMessage('Please include a valid email').normalizeEmail(),
+  // Trim first: a stray leading/trailing space from pasting credentials would
+  // otherwise fail isEmail() and surface a confusing 400 "Validation failed".
+  body('email').trim().isEmail().withMessage('Please include a valid email').normalizeEmail(),
   body('password').exists().withMessage('Password is required')
 ];
 
