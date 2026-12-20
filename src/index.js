@@ -55,7 +55,7 @@ app.use(cors({
     return callback(null, false);
   },
   credentials: true,
-  exposedHeaders: ['X-Request-ID', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Retry-After', 'ETag', 'X-Cache']
+  exposedHeaders: ['X-CSRF-Token', 'X-Request-ID', 'RateLimit-Limit', 'RateLimit-Remaining', 'RateLimit-Reset', 'Retry-After', 'ETag', 'X-Cache']
 }));
 
 // 2. Response Compression (Gzip / Deflate for all text & json > 1KB)
@@ -86,26 +86,10 @@ app.use(helmet({
 }));
 app.use(hpp()); // Prevent HTTP Parameter Pollution
 
-// 6. Data sanitization against XSS
-const sanitize = (data) => {
-  if (typeof data === 'string') {
-    return data.replace(/<[^>]*>/g, '');
-  }
-  if (Array.isArray(data)) {
-    return data.map(item => sanitize(item));
-  }
-  if (typeof data === 'object' && data !== null) {
-    const cleanObj = {};
-    for (const key in data) {
-      cleanObj[key] = sanitize(data[key]);
-    }
-    return cleanObj;
-  }
-  return data;
-};
+const { sanitize, sanitizeBody } = require('./middleware/sanitize');
 
 app.use((req, res, next) => {
-  if (req.body) req.body = sanitize(req.body);
+  if (req.body) req.body = sanitizeBody(req.body, req.path);
   if (req.query) {
     const cleanedQuery = sanitize(req.query);
     Object.defineProperty(req, 'query', {

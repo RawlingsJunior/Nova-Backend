@@ -24,7 +24,13 @@ const isSecure = () =>
 
 const sameSitePolicy = () => (process.env.COOKIE_SAMESITE || 'lax').toLowerCase();
 
-const baseCookieOptions = () => {
+const baseCookieOptions = (res) => {
+  // Render cannot set a cookie for the clinic domain. Keep all auth cookies
+  // host-only and partitioned by the browser's top-level site on Render.
+  const hostname = res.req?.hostname || process.env.RENDER_EXTERNAL_HOSTNAME || '';
+  if (hostname.toLowerCase().endsWith('.onrender.com')) {
+    return { httpOnly: true, secure: true, sameSite: 'none', partitioned: true, path: '/' };
+  }
   /** @type {Record<string, unknown>} */
   const opts = {
     httpOnly: true,
@@ -37,18 +43,21 @@ const baseCookieOptions = () => {
 };
 
 const setSessionCookie = (res, token) => {
-  res.cookie(SESSION_COOKIE, token, { ...baseCookieOptions(), maxAge: SESSION_MAX_AGE_MS });
+  res.cookie(SESSION_COOKIE, token, { ...baseCookieOptions(res), maxAge: SESSION_MAX_AGE_MS });
   // Double-submit CSRF token — readable by the SPA on purpose, it is not a secret.
-  res.cookie(CSRF_COOKIE, crypto.randomBytes(24).toString('hex'), {
-    ...baseCookieOptions(),
+  const csrf = crypto.randomBytes(24).toString('hex');
+  res.set('X-CSRF-Token', csrf);
+  res.set('Cache-Control', 'private, no-store');
+  res.cookie(CSRF_COOKIE, csrf, {
+    ...baseCookieOptions(res),
     httpOnly: false,
     maxAge: SESSION_MAX_AGE_MS
   });
 };
 
 const clearSessionCookie = (res) => {
-  res.clearCookie(SESSION_COOKIE, baseCookieOptions());
-  res.clearCookie(CSRF_COOKIE, { ...baseCookieOptions(), httpOnly: false });
+  res.clearCookie(SESSION_COOKIE, baseCookieOptions(res));
+  res.clearCookie(CSRF_COOKIE, { ...baseCookieOptions(res), httpOnly: false });
 };
 
 /**
@@ -58,14 +67,14 @@ const clearSessionCookie = (res) => {
  */
 const setResetCookie = (res, token) => {
   res.cookie(RESET_COOKIE, token, {
-    ...baseCookieOptions(),
+    ...baseCookieOptions(res),
     maxAge: RESET_MAX_AGE_MS,
     path: '/api/auth'
   });
 };
 
 const clearResetCookie = (res) => {
-  res.clearCookie(RESET_COOKIE, { ...baseCookieOptions(), path: '/api/auth' });
+  res.clearCookie(RESET_COOKIE, { ...baseCookieOptions(res), path: '/api/auth' });
 };
 
 /** Minimal cookie header parser so we do not depend on an extra package. */

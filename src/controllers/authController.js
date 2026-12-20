@@ -25,6 +25,7 @@ const {
   setResetCookie,
   clearResetCookie,
   parseCookies,
+  CSRF_COOKIE,
   RESET_COOKIE,
   revokeJti,
   invalidateUserSessions
@@ -325,6 +326,9 @@ const getMe = (req, res) => readSessionUser(req, res, false);
 const getSession = (req, res) => {
   res.set('Cache-Control', 'private, no-store');
   if (!req.user?.id) return res.json(null);
+  // Restore the double-submit header after a reload on a different origin.
+  const csrf = parseCookies(req)[CSRF_COOKIE];
+  if (csrf && /^[a-f0-9]{48}$/.test(csrf)) res.set('X-CSRF-Token', csrf);
   return readSessionUser(req, res, true);
 };
 

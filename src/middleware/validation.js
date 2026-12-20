@@ -43,8 +43,10 @@ const registerValidation = [
 const loginValidation = [
   // Trim first: a stray leading/trailing space from pasting credentials would
   // otherwise fail isEmail() and surface a confusing 400 "Validation failed".
-  body('email').trim().isEmail().withMessage('Please include a valid email').normalizeEmail(),
-  body('password').exists().withMessage('Password is required')
+  // Match signup without collapsing distinct dotted addresses or + aliases.
+  body('email').trim().isEmail().withMessage('Please include a valid email')
+    .customSanitizer(value => value.toLowerCase()),
+  body('password').isString().bail().notEmpty().withMessage('Password is required').hide()
 ];
 
 // Appointment Validation

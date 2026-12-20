@@ -35,7 +35,9 @@ test('session matches the current role and rejects stale permissions', async t =
   t.mock.method(jwt, 'verify', () => ({ id: 'one', role: 'admin' }));
   const rows = [{ id: 'one', role: 'user' }, { id: 'one', role: 'admin' }];
   t.mock.method(db, 'query', async () => ({ rows }));
-  const signedIn = await request('/session', 'nova_session=test');
+  const csrf = 'a'.repeat(48);
+  const signedIn = await request('/session', 'nova_session=test; nova_csrf=' + csrf);
+  assert.equal(signedIn['X-CSRF-Token'], csrf);
   assert.equal(signedIn.body.role, 'admin');
   rows.pop();
   assert.equal((await request('/session', 'nova_session=test')).body, null);
