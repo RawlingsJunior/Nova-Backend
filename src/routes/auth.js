@@ -51,7 +51,7 @@ router.post('/mfa/disable', authMiddleware, mfaDisable);
 // Admin-only management
 router.post('/admin-create-user', authMiddleware, adminMiddleware, adminCreateUser);
 router.post('/admin-reset-password', authMiddleware, adminMiddleware, adminResetPassword);
-router.get('/pending-admins', authMiddleware, adminMiddleware, getPendingAdmins);
+router.get('/pending-admins', authMiddleware, superAdminMiddleware, getPendingAdmins);
 router.post('/pending-admins', authMiddleware, superAdminMiddleware, addPendingAdmin);
 router.delete('/pending-admins/:email', authMiddleware, superAdminMiddleware, removePendingAdmin);
 

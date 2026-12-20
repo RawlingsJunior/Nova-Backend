@@ -1,3 +1,4 @@
+const { nonAdminAccount } = require('../lib/accountAccess');
 const db = require('../config/db');
 
 const getProfile = async (req, res) => {
@@ -68,10 +69,14 @@ const getAllUsers = async (req, res) => {
       ) appts ON appts.user_id = p.id
     `;
     const params = [];
-    if (role === 'patient') {
-      query += ` WHERE (r.role NOT IN ('admin', 'super_admin') OR r.role IS NULL) `;
-    } else if (role === 'admin') {
-      query += ` WHERE r.role IN ('admin', 'super_admin') `;
+    const staffRequested = role === 'admin' || role === 'super_admin';
+    if (staffRequested && req.user.role !== 'super_admin') {
+      return res.status(403).json({ message: 'Only super administrators can list administrators.' });
+    }
+    if (req.user.role !== 'super_admin' || role === 'patient') {
+      query += ' WHERE ' + nonAdminAccount('p.id');
+    } else if (staffRequested) {
+      query += " WHERE r.role IN ('admin', 'super_admin') ";
     }
     query += ` ORDER BY p.created_at DESC`;
     

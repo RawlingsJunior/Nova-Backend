@@ -1,3 +1,4 @@
+const { nonAdminAccount, accountScope } = require('../lib/accountAccess');
 const db = require('../config/db');
 const { logAuditEvent } = require('../lib/auditLogger');
 
@@ -81,10 +82,14 @@ const getAllProfiles = async (req, res) => {
       LEFT JOIN users u ON p.id = u.id
     `;
     const params = [];
-    if (role === 'patient') {
-      query += ` WHERE (ur.role NOT IN ('admin', 'super_admin') OR ur.role IS NULL) `;
-    } else if (role === 'admin') {
-      query += ` WHERE ur.role IN ('admin', 'super_admin') `;
+    const staffRequested = role === 'admin' || role === 'super_admin';
+    if (staffRequested && req.user.role !== 'super_admin') {
+      return res.status(403).json({ message: 'Only super administrators can list administrators.' });
+    }
+    if (req.user.role !== 'super_admin' || role === 'patient') {
+      query += ' WHERE ' + nonAdminAccount('p.id');
+    } else if (staffRequested) {
+      query += " WHERE ur.role IN ('admin', 'super_admin') ";
     }
     query += ` ORDER BY p.created_at DESC`;
 
@@ -104,7 +109,7 @@ const getProfileById = async (req, res) => {
       `SELECT p.*, ur.role
        FROM profiles p
        LEFT JOIN user_roles ur ON p.id = ur.user_id
-       WHERE p.id = $1`,
+       WHERE p.id = $1 AND ${accountScope(req.user, 'p.id')}`,
       [req.params.id]
     );
     if (result.rows.length === 0) {
@@ -132,6 +137,9 @@ const updateProfileByAdmin = async (req, res) => {
   const registration_completed = req.body.registration_completed !== undefined ? req.body.registration_completed : req.body.registrationCompleted;
   const medical_history = req.body.medical_history || req.body.medicalHistory;
   const role = req.body.role;
+  if (req.user.role !== 'super_admin' && role != null && role !== 'user' && role !== 'patient') {
+    return res.status(403).json({ message: 'Only super administrators can assign roles.' });
+  }
 
   try {
     const result = await db.query(
@@ -149,7 +157,7 @@ const updateProfileByAdmin = async (req, res) => {
         registration_completed = COALESCE($11, registration_completed),
         medical_history = COALESCE($12, medical_history),
         updated_at = CURRENT_TIMESTAMP
-       WHERE id = $13
+       WHERE id = $13 AND ${accountScope(req.user, 'profiles.id')}
        RETURNING *`,
       [full_name, phone, nationality, gender, date_of_birth, address, blood_group, region,
        emergency_contact_name, emergency_contact_phone, registration_completed, medical_history, req.params.id]
@@ -158,23 +166,18 @@ const updateProfileByAdmin = async (req, res) => {
       return res.status(404).json({ message: 'Profile not found' });
     }
 
-    if (role) {
-      // Check role assignment authorization
+    if (role && req.user.role === 'super_admin') {
       /** @type {any} */
       const targetRoleRes = await db.query('SELECT role FROM user_roles WHERE user_id = $1', [req.params.id]);
       const currentTargetRole = targetRoleRes.rows[0]?.role;
 
-      if (currentTargetRole === 'super_admin' && req.user.role !== 'super_admin') {
-        return res.status(403).json({ message: 'Access denied: Only Super Admin can modify Super Admin accounts.' });
-      }
-
-      if ((role === 'admin' || role === 'super_admin' || currentTargetRole === 'admin') && req.user.role !== 'super_admin') {
-        return res.status(403).json({ message: 'Access denied: Only Super Admin can assign or alter administrative roles.' });
-      }
-
-      await db.query('DELETE FROM user_roles WHERE user_id = $1', [req.params.id]);
+      // Replace roles in one statement so a staff account is never temporarily unprotected.
       await db.query(
-        'INSERT INTO user_roles (user_id, role) VALUES ($1, $2)',
+        `WITH removed AS (
+           DELETE FROM user_roles WHERE user_id = $1 AND role <> $2
+         )
+         INSERT INTO user_roles (user_id, role) VALUES ($1, $2)
+         ON CONFLICT (user_id, role) DO NOTHING`,
         [req.params.id, role]
       );
 

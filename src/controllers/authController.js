@@ -1,3 +1,4 @@
+const { accountScope } = require('../lib/accountAccess');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -359,6 +360,7 @@ const getMe = async (req, res) => {
  */
 const mfaSetup = async (req, res) => {
   try {
+    /** @type {{ rows: Array<{ mfa_enabled: boolean, mfa_secret: string | null }> }} */
     const current = await db.query('SELECT mfa_enabled, mfa_secret FROM users WHERE id = $1', [req.user.id]);
     const user = current.rows[0];
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -547,6 +549,11 @@ const adminCreateUser = async (req, res) => {
     ocularHistory, systemicConditions, currentMedications, familyEyeHistory, allergies
   } = req.body;
 
+  const assignedRole = role || 'user';
+  if (assignedRole !== 'user' && req.user.role !== 'super_admin') {
+    return res.status(403).json({ message: 'Only super administrators can create administrators.' });
+  }
+
   const client = await db.pool.connect();
 
   try {
@@ -587,13 +594,6 @@ const adminCreateUser = async (req, res) => {
        VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)`,
       [userId, ocularHistory || '', systemicConditions || '', currentMedications || '', familyEyeHistory || '', allergies || '']
     );
-
-    // 6. Assign role with Super Admin privilege protection
-    const assignedRole = role || 'user';
-    if ((assignedRole === 'admin' || assignedRole === 'super_admin') && req.user.role !== 'super_admin') {
-      await client.query('ROLLBACK');
-      return res.status(403).json({ message: 'Access denied: Only Super Admin can create administrator accounts.' });
-    }
 
     await client.query(
       'INSERT INTO user_roles (user_id, role) VALUES ($1, $2)',
@@ -641,22 +641,20 @@ const adminResetPassword = async (req, res) => {
     /** @type {any} */
     const targetRoleRes = await db.query('SELECT role FROM user_roles WHERE user_id = $1', [userId]);
     const targetRole = targetRoleRes.rows[0]?.role;
-
-    if (targetRole === 'super_admin' && req.user.role !== 'super_admin') {
-      return res.status(403).json({ message: 'Access denied: Only Super Admin can reset Super Admin passwords.' });
-    }
-    if (targetRole === 'admin' && req.user.role !== 'super_admin') {
-      return res.status(403).json({ message: 'Access denied: Only Super Admin can reset Administrator passwords.' });
+    if (req.user.role !== 'super_admin' && targetRoleRes.rows.some(row => ['admin', 'super_admin'].includes(row.role))) {
+      return res.status(403).json({ message: 'Only super administrators can reset administrator passwords.' });
     }
 
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
     // Update password and clear any lockout status
-    await db.query(
-      'UPDATE users SET password_hash = $1, failed_login_attempts = 0, locked_until = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+    const changed = await db.query(
+      `UPDATE users SET password_hash = $1, failed_login_attempts = 0, locked_until = NULL,
+       updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND ${accountScope(req.user, 'users.id')} RETURNING id`,
       [hashedPassword, userId]
     );
+    if (!changed.rows.length) return res.status(404).json({ message: 'Account not found' });
 
     // SEC-02: revoke any active sessions for the affected account.
     invalidateUserSessions(userId);

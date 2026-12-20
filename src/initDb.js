@@ -1,9 +1,4 @@
 const db = require('./config/db');
-const bcrypt = require('bcryptjs');
-
-const DEFAULT_ADMIN_EMAIL = 'admin@novaeyecare.com';
-const DEFAULT_ADMIN_PASSWORD = 'admin@novaeyecare';
-const DEFAULT_ADMIN_NAME = 'System Admin';
 
 const initializeDatabase = async () => {
   console.log('Initializing database schema extensions...');
@@ -53,28 +48,6 @@ const initializeDatabase = async () => {
           ALTER TABLE appointments ADD COLUMN doctor_name TEXT;
         END IF;
       END $$;
-    `);
-
-    // Seed default team section in cms_content if not exists
-    await db.query(`
-      INSERT INTO cms_content (section_key, content_json)
-      VALUES ('team', '{
-        "members": [
-          {
-            "name": "Dr. Sylvester Kyeremeh",
-            "title": "Lead Optometrist & Vision Specialist",
-            "bio": "Dr. Sylvester Kyeremeh has extensive clinical optometry experience, specializing in pediatric eye care, advanced vision therapy, and premium ocular diagnostics.",
-            "photo": ""
-          },
-          {
-            "name": "Dr. Elizabeth Mana Akpakli",
-            "title": "Senior Optometrist & Ocular Health Specialist",
-            "bio": "Dr. Elizabeth Mana Akpakli is an expert in ocular disease diagnostics, low vision rehabilitation, and custom contact lens fittings.",
-            "photo": ""
-          }
-        ]
-      }')
-      ON CONFLICT (section_key) DO NOTHING;
     `);
 
     // Ensure profiles table exists
@@ -182,83 +155,6 @@ const initializeDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
       CREATE INDEX IF NOT EXISTS idx_users_locked ON users(locked_until);
     `);
-
-    // Ensure Super Admin accounts exist with seeded credentials
-    const adminAccounts = [
-      {
-        email: 'superadmin@novaeyecare.com',
-        password: 'novaeyecare',
-        name: 'Super Administrator'
-      },
-      {
-        email: DEFAULT_ADMIN_EMAIL,
-        password: DEFAULT_ADMIN_PASSWORD,
-        name: DEFAULT_ADMIN_NAME
-      }
-    ];
-
-    const adminClient = await db.pool.connect();
-    try {
-      await adminClient.query('BEGIN');
-
-      for (const account of adminAccounts) {
-        /** @type {any} */
-        const existingAdmin = await adminClient.query(
-          'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
-          [account.email]
-        );
-
-        const passwordHash = await bcrypt.hash(account.password, 10);
-        let adminUserId;
-
-        if (existingAdmin.rows.length > 0) {
-          adminUserId = existingAdmin.rows[0].id;
-          await adminClient.query(
-            'UPDATE users SET password_hash = $1, failed_login_attempts = 0, locked_until = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-            [passwordHash, adminUserId]
-          );
-        } else {
-          /** @type {any} */
-          const insertedAdmin = await adminClient.query(
-            'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id',
-            [account.email, passwordHash]
-          );
-          adminUserId = insertedAdmin.rows[0].id;
-        }
-
-        await adminClient.query(
-          `INSERT INTO profiles (id, full_name, email)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (id) DO UPDATE SET
-             full_name = EXCLUDED.full_name,
-             email = EXCLUDED.email,
-             updated_at = CURRENT_TIMESTAMP`,
-          [adminUserId, account.name, account.email]
-        );
-
-        // Ensure Super Admin role
-        await adminClient.query('DELETE FROM user_roles WHERE user_id = $1', [adminUserId]);
-        await adminClient.query(
-          `INSERT INTO user_roles (user_id, role) VALUES ($1, 'super_admin')`,
-          [adminUserId]
-        );
-
-        await adminClient.query(
-          `INSERT INTO pending_admin_emails (email)
-           VALUES ($1)
-           ON CONFLICT (email) DO NOTHING`,
-          [account.email]
-        );
-        console.log(`Super admin account ensured: ${account.email}`);
-      }
-
-      await adminClient.query('COMMIT');
-    } catch (seedErr) {
-      await adminClient.query('ROLLBACK');
-      throw seedErr;
-    } finally {
-      adminClient.release();
-    }
 
     console.log('Database initialization completed successfully');
   } catch (err) {

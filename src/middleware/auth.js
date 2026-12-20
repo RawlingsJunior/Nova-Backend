@@ -1,3 +1,4 @@
+const db = require('../config/db');
 const jwt = require('jsonwebtoken');
 const logger = require('../lib/logger');
 const { parseCookies, SESSION_COOKIE, isSessionValid } = require('../lib/session');
@@ -59,7 +60,7 @@ const ROLE_PERMISSIONS = {
 /**
  * Standard JWT Authentication Middleware
  */
-const authMiddleware = (req, res, next) => {
+const authMiddleware = async (req, res, next) => {
   const { token, source } = extractToken(req);
 
   if (!token) {
@@ -73,11 +74,26 @@ const authMiddleware = (req, res, next) => {
     const decoded = /** @type {any} */ (jwt.verify(token, process.env.JWT_SECRET || 'secret'));
 
     // Reject revoked sessions (logout) and sessions invalidated by a password change.
-    if (!isSessionValid(decoded)) {
+    if (decoded.purpose || !isSessionValid(decoded)) {
       return res.status(401).json({
         error: 'SESSION_REVOKED',
         message: 'Your session is no longer valid. Please sign in again.'
       });
+    }
+
+    // A demotion must take effect even for an unexpired staff session.
+    if (['admin', 'super_admin'].includes(decoded.role?.toLowerCase())) {
+      try {
+        const current = await db.query(
+          'SELECT 1 FROM user_roles WHERE user_id = $1 AND role = $2',
+          [decoded.id, decoded.role.toLowerCase()]
+        );
+        if (!current.rows.length) {
+          return res.status(401).json({ message: 'Account permissions changed. Sign in again.' });
+        }
+      } catch {
+        return res.status(503).json({ message: 'Unable to verify account permissions.' });
+      }
     }
 
     attachUser(/** @type {any} */ (req), decoded);
@@ -110,7 +126,7 @@ const optionalAuthMiddleware = (req, res, next) => {
 
   try {
     const decoded = /** @type {any} */ (jwt.verify(token, process.env.JWT_SECRET || 'secret'));
-    if (isSessionValid(decoded)) {
+    if (!decoded.purpose && isSessionValid(decoded)) {
       attachUser(/** @type {any} */ (req), decoded);
       (/** @type {any} */ (req)).sessionSource = source;
     } else {

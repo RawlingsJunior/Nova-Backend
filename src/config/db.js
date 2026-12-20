@@ -36,6 +36,8 @@ const RETRYABLE_CODES = new Set([
 
 /**
  * Execute query with exponential backoff and randomized jitter for transient faults
+ * @param {string} text SQL statement using the default object row mode.
+ * @param {unknown[]} [params] Positional query parameters.
  */
 async function queryWithRetry(text, params, maxRetries = 3) {
   let attempt = 0;
